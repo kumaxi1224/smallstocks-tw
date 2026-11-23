@@ -9,6 +9,21 @@ app's internal Quote struct (camelCase). Read-only by design:
 - never downloads or activates a CA certificate
 - never calls any order API, so it cannot place trades
 
+Requires shioaji==1.8.0b1 (pip install "shioaji==1.8.0b1"). Two channels
+share the one login and the one /quotes endpoint:
+
+- Taiwan codes stream (Tick + BidAsk) exactly as before. Contract
+  resolution prefers the contracts v2 API (api.contracts.get), which
+  replaced the legacy api.Contracts tree in 1.7+; the legacy tree is
+  kept as a fallback lookup.
+- US stock tickers (plain tickers: NVDA, AAPL, BRK.B, ...) are resolved
+  via api.contracts.get(code, region="US") and served from
+  api.snapshots polling (~every 20s): price is the snapshot close (the
+  last trade price), previous is the contract info reference, and
+  sourceAt is the snapshot's own timestamp. A best-effort tick
+  subscription is also placed; live US ticks are unverified, so the
+  snapshot channel is the guarantee.
+
 Modes:
   --mock        synthetic quotes, no Shioaji login (for chain testing)
   (default)     real Shioaji login; needs env SHIOAJI_API_KEY and
@@ -30,17 +45,58 @@ import secrets
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(HERE, "sidecar-token.txt")
 TZ_OFFSET_MS = 8 * 3600 * 1000  # Asia/Taipei, matches the app's +0800 handling
+TAIPEI = timezone(timedelta(hours=8))
+US_POLL_SECONDS = 20  # snapshot cadence for the US channel
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def is_us_stock_code(code: str) -> bool:
+    """Mirror of core.rs is_us_stock_symbol: a plain ticker — no ^ index
+    prefix, no =F/=X suffix, no digit (Taiwan codes all carry one), and
+    not the TAIFEX family code TXF. Class-share dots ride along (BRK.B)."""
+    if not code or code.startswith("^") or "=" in code:
+        return False
+    if any(ch.isdigit() for ch in code):
+        return False
+    return code != "TXF"
+
+
+def snapshot_ts_ms(snap):
+    """The snapshot's own timestamp as epoch milliseconds, or None.
+
+    shioaji's Snapshot.ts is an integer Unix timestamp in nanoseconds;
+    be liberal about the unit so a unit change cannot silently turn
+    into a wrong source time. A missing/unusable ts yields None and the
+    caller drops the snapshot — source time is never faked."""
+    ts = getattr(snap, "ts", None)
+    if isinstance(ts, (int, float)) and ts > 0:
+        if ts >= 10**17:  # nanoseconds
+            return int(ts // 10**6)
+        if ts >= 10**14:  # microseconds
+            return int(ts // 10**3)
+        if ts >= 10**11:  # milliseconds
+            return int(ts)
+        return int(ts * 1000)  # seconds
+    dt = getattr(snap, "datetime", None)
+    if isinstance(dt, datetime):
+        return int(dt.timestamp() * 1000)
+    return None
+
+
+def taipei_date_str(ms: int) -> str:
+    """YYYYMMDD of an epoch-ms instant in Asia/Taipei — the app's own
+    calendar, matching how the Yahoo adapter dates US quotes."""
+    return datetime.fromtimestamp(ms / 1000, tz=TAIPEI).strftime("%Y%m%d")
 
 
 def load_or_create_token() -> str:
@@ -78,6 +134,8 @@ class QuoteCache:
             "ask": None, "previous": None, "tradeAt": None,
             "dayHigh": None, "dayLow": None, "sourceAt": None,
             "_pctChg": None,
+            # US snapshot channel only; Taiwan streaming leaves these None.
+            "open": None, "volume": None, "_date": None,
         }
 
     def on_tick(self, tick):
@@ -113,6 +171,44 @@ class QuoteCache:
             q = self._q.setdefault(code, self._blank(code))
             q["name"] = name
 
+    def on_us_snapshot(self, code, name, previous, snap):
+        """One US snapshot. close is the last trade price; buy/sell are
+        the snapshot's order book and land in bid/ask, never in price.
+        sourceAt/tradeAt are the snapshot's own timestamp; a snapshot
+        without one is dropped rather than dated by our clock."""
+        ts = snapshot_ts_ms(snap)
+        if ts is None:
+            return
+        close = getattr(snap, "close", None)
+        price = float(close) if close else None
+        if previous is None:
+            # Fallback when the contract info reference is unavailable:
+            # previous close = close - change_price, from the same snapshot.
+            change = getattr(snap, "change_price", None)
+            if price is not None and change is not None:
+                previous = price - float(change)
+        with self._lock:
+            q = self._q.setdefault(code, self._blank(code))
+            if q["sourceAt"] is not None and ts < q["sourceAt"]:
+                return  # out of order: never rewind a quote
+            if name:
+                q["name"] = name
+            q["price"] = price
+            q["previous"] = previous
+            q["tradeAt"] = ts
+            q["sourceAt"] = ts
+            q["open"] = float(snap.open) if getattr(snap, "open", None) else None
+            q["dayHigh"] = float(snap.high) if getattr(snap, "high", None) else None
+            q["dayLow"] = float(snap.low) if getattr(snap, "low", None) else None
+            total_volume = getattr(snap, "total_volume", None)
+            q["volume"] = int(total_volume) if total_volume is not None else None
+            buy = getattr(snap, "buy_price", None)
+            sell = getattr(snap, "sell_price", None)
+            q["bid"] = float(buy) if buy else None
+            q["ask"] = float(sell) if sell else None
+            # The app dates every quote in its own (Taipei) calendar.
+            q["_date"] = taipei_date_str(ts)
+
     def snapshot(self, codes):
         out = []
         with self._lock:
@@ -142,9 +238,16 @@ class QuoteCache:
                     "tradeAt": q["tradeAt"],
                     "dayHigh": q["dayHigh"],
                     "dayLow": q["dayLow"],
+                    # Extra snapshot fields (the app's Quote has no open /
+                    # volume; its parser ignores them). None on the Taiwan
+                    # streaming channel.
+                    "open": q["open"],
+                    "volume": q["volume"],
                     "sourceAt": q["sourceAt"],
                     "receivedAt": now_ms(),
-                    "date": datetime.now().strftime("%Y%m%d"),
+                    # US entries carry the Taipei date of their own source
+                    # time; Taiwan entries keep the local calendar date.
+                    "date": q["_date"] or datetime.now().strftime("%Y%m%d"),
                     "source": "Shioaji",
                 })
         return out
@@ -156,6 +259,7 @@ class ShioajiFeed:
     def __init__(self, cache: QuoteCache, simulation: bool):
         import shioaji as sj  # imported lazily so --mock needs no install
 
+        self._sj = sj
         self.cache = cache
         self.api = sj.Shioaji(simulation=simulation)
         api_key = os.environ.get("SHIOAJI_API_KEY", "")
@@ -168,33 +272,75 @@ class ShioajiFeed:
         self.api.login(api_key=api_key, secret_key=secret_key)
         self._subscribed = set()
         self._lock = threading.Lock()
+        # US channel: code -> (contract, name, reference, reference date).
+        self._us = {}
+        self._us_dead = set()
+        self._us_lock = threading.Lock()
+        self._us_thread = None
 
         @self.api.on_tick_stk_v1()
         def _tick(exchange, tick):
-            self.cache.on_tick(tick)
+            # A malformed or foreign-shaped event (the US tick event's
+            # exact shape is unverified) must never kill the feed thread;
+            # well-formed Taiwan ticks flow through exactly as before.
+            try:
+                self.cache.on_tick(tick)
+            except Exception:
+                pass
 
         @self.api.on_bidask_stk_v1()
         def _bidask(exchange, bidask):
-            self.cache.on_bidask(bidask)
+            try:
+                self.cache.on_bidask(bidask)
+            except Exception:
+                pass
+
+    def _tw_contract(self, code):
+        """Resolve a Taiwan code, contracts v2 first (the legacy
+        api.Contracts tree is deprecated in 1.8), legacy tree as fallback."""
+        try:
+            contract = self.api.contracts.get(code)
+            if contract is not None:
+                return contract
+        except Exception:
+            pass
+        try:
+            for market in (self.api.Contracts.Stocks.TSE,
+                           self.api.Contracts.Stocks.OTC):
+                try:
+                    contract = market[code]
+                except Exception:
+                    contract = None
+                if contract is not None:
+                    return contract
+        except Exception:
+            pass
+        return None
+
+    def _contract_name(self, contract, code):
+        """Display name: contracts v2 keeps it on the info object; the
+        legacy contract carried it directly. Try both, keep what exists."""
+        try:
+            info = self.api.contracts.info(contract)
+            name = getattr(info, "name", "") or ""
+            if name:
+                return name
+        except Exception:
+            pass
+        return getattr(contract, "name", "") or ""
 
     def ensure(self, codes):
         from shioaji.constant import QuoteType, QuoteVersion
 
+        tw_codes = [c for c in codes if not is_us_stock_code(c)]
+        us_codes = [c for c in codes if is_us_stock_code(c)]
         with self._lock:
-            todo = [c for c in codes if c not in self._subscribed]
+            todo = [c for c in tw_codes if c not in self._subscribed]
             for code in todo:
-                contract = None
-                for market in (self.api.Contracts.Stocks.TSE,
-                               self.api.Contracts.Stocks.OTC):
-                    try:
-                        contract = market[code]
-                    except Exception:
-                        contract = None
-                    if contract is not None:
-                        break
+                contract = self._tw_contract(code)
                 if contract is None:
                     continue
-                self.cache.set_name(code, getattr(contract, "name", "") or "")
+                self.cache.set_name(code, self._contract_name(contract, code))
                 # A code whose subscription fails must not break the whole
                 # batch: skip it (it is retried on the next request).
                 try:
@@ -207,9 +353,110 @@ class ShioajiFeed:
                 except Exception:
                     continue
                 self._subscribed.add(code)
+        if us_codes:
+            self._ensure_us(us_codes)
+
+    # -- US channel ------------------------------------------------------
+
+    def _us_info(self, contract):
+        """(name, reference) from the contract info object; either may be
+        missing, in which case the snapshot's own change_price covers the
+        previous close (see QuoteCache.on_us_snapshot)."""
+        try:
+            info = self.api.contracts.info(contract)
+        except Exception:
+            return "", None
+        reference = getattr(info, "reference", None)
+        return (getattr(info, "name", "") or "",
+                float(reference) if reference else None)
+
+    def _ensure_us(self, codes):
+        new_items = []
+        with self._us_lock:
+            for code in codes:
+                if code in self._us or code in self._us_dead:
+                    continue
+                try:
+                    contract = self.api.contracts.get(code, region="US")
+                except Exception:
+                    contract = None
+                if contract is None:
+                    # Not a US-listed code (or not resolvable): remember
+                    # and let the app's Yahoo fill carry it.
+                    self._us_dead.add(code)
+                    continue
+                name, reference = self._us_info(contract)
+                entry = (contract, name, reference,
+                         datetime.now(tz=TAIPEI).strftime("%Y%m%d"))
+                self._us[code] = entry
+                new_items.append((code, entry))
+                self._subscribe_us_tick(contract)
+            need_thread = bool(self._us) and self._us_thread is None
+        # Fetch the new codes' first snapshots synchronously so the very
+        # first /quotes answer already carries them.
+        if new_items:
+            self._poll_us(new_items)
+        if need_thread:
+            self._us_thread = threading.Thread(
+                target=self._us_poll_loop, daemon=True)
+            self._us_thread.start()
+
+    def _subscribe_us_tick(self, contract):
+        """Best effort: streaming US ticks are unverified (the probe ran
+        outside US hours), so the snapshot poll below is the guarantee
+        and any failure here is silent. If ticks do arrive through the
+        stk v1 callback, QuoteCache.on_tick updates the same entry."""
+        try:
+            self.api.subscribe(contract,
+                               quote_type=self._sj.QuoteType.Tick)
+            return
+        except Exception:
+            pass
+        try:
+            from shioaji.constant import QuoteType, QuoteVersion
+
+            self.api.quote.subscribe(contract, quote_type=QuoteType.Tick,
+                                     version=QuoteVersion.v1)
+        except Exception:
+            pass
+
+    def _poll_us(self, items):
+        contracts = [entry[0] for _, entry in items]
+        try:
+            snaps = self.api.snapshots(contracts)
+        except Exception:
+            return
+        by_code = {getattr(s, "code", ""): s for s in (snaps or [])}
+        for code, entry in items:
+            snap = by_code.get(code)
+            if snap is not None:
+                self.cache.on_us_snapshot(code, entry[1], entry[2], snap)
+
+    def _us_poll_loop(self):
+        while True:
+            time.sleep(US_POLL_SECONDS)
+            today = datetime.now(tz=TAIPEI).strftime("%Y%m%d")
+            with self._us_lock:
+                items = list(self._us.items())
+                # The info reference is the previous close of the current
+                # session: refresh it once per Taipei day so a long-lived
+                # sidecar never serves a stale previous close.
+                stale = [(code, entry) for code, entry in items
+                         if entry[3] != today]
+                for code, entry in stale:
+                    name, reference = self._us_info(entry[0])
+                    self._us[code] = (entry[0], name or entry[1],
+                                      reference if reference is not None
+                                      else entry[2], today)
+                items = list(self._us.items())
+            if items:
+                self._poll_us(items)
 
 
 MOCK_BASE = {"2330": 2340.0, "2317": 182.5, "0050": 100.95}
+
+
+MOCK_US_BASE = {"NVDA": 175.5, "AAPL": 227.3, "QQQ": 520.0, "SPY": 590.0}
 
 
 class MockFeed:
@@ -219,9 +466,17 @@ class MockFeed:
         self.cache = cache
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
+        # US codes the app has asked for, filled by ensure(): the mock
+        # answers them with synthetic snapshots, like the real US channel.
+        self._us = {}
 
     def start(self):
         self._thread.start()
+
+    def ensure(self, codes):
+        for code in codes:
+            if is_us_stock_code(code) and code not in self._us:
+                self._us[code] = MOCK_US_BASE.get(code, 100.0)
 
     def _run(self):
         class T:
@@ -230,6 +485,20 @@ class MockFeed:
         step = 0
         while not self._stop.is_set():
             step += 1
+            for code, base in self._us.items():
+                price = base + ((step * 3) % 7) - 3
+                snap = T()
+                snap.ts = now_ms() * 10**6  # nanoseconds, like Snapshot.ts
+                snap.close = price
+                snap.open = base
+                snap.high = price + 1.5
+                snap.low = price - 1.5
+                snap.total_volume = 1000 * step
+                snap.buy_price = price - 0.02
+                snap.sell_price = price + 0.02
+                snap.change_price = price - base * 0.99
+                self.cache.on_us_snapshot(code, f"Mock {code}",
+                                          base * 0.99, snap)
             for code, base in MOCK_BASE.items():
                 price = base + ((step * 7) % 11) - 5
                 t = T()

@@ -209,6 +209,82 @@ fn fetch_tw(
         }),
     }
 }
+/// Combines the per-route footer notes of one poll round into a single
+/// note (each route reports only when a fallback happened).
+fn merge_note(note: Option<String>, extra: Option<String>) -> Option<String> {
+    match (note, extra) {
+        (Some(a), Some(b)) => Some(format!("{a}；{b}")),
+        (a, b) => a.or(b),
+    }
+}
+/// Splits the Yahoo bucket into the US stock tickers the Shioaji sidecar
+/// can also serve and the symbols that stay Yahoo-only (^ indices, =F
+/// futures, =X exchange rates), preserving order within each half.
+fn split_yahoo_bucket(codes: Vec<String>) -> (Vec<String>, Vec<String>) {
+    codes
+        .into_iter()
+        .partition(|c| core::is_us_stock_symbol(c))
+}
+/// One US-stock fetch round under the configured source: the local Shioaji
+/// sidecar first when selected (Yahoo fills whatever it did not return),
+/// plain Yahoo otherwise — the fetch_tw pattern with Yahoo in the MIS
+/// role. Any sidecar failure falls back to a pure Yahoo round, so the
+/// worst case is exactly the pre-sidecar behavior. Ok carries the quotes
+/// served plus a note whenever a fallback happened, for the UI footer.
+fn fetch_us(
+    client: &reqwest::blocking::Client,
+    sidecar_client: &reqwest::blocking::Client,
+    quote_source: &str,
+    sidecar_port: u16,
+    codes: &[String],
+) -> Result<(Vec<core::Quote>, Option<String>), String> {
+    if quote_source != "shioaji" {
+        return yahoo::fetch(client, codes).map(|q| (q, None));
+    }
+    match core::sidecar_token(&data_dir()) {
+        Some(token) => match fetch_sidecar(sidecar_client, sidecar_port, &token, codes) {
+            Ok(quotes) => {
+                let missing: Vec<String> = codes
+                    .iter()
+                    .filter(|c| !quotes.iter().any(|q| &q.symbol == *c))
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    Ok((quotes, None))
+                } else {
+                    match yahoo::fetch(client, &missing) {
+                        Ok(yahoo) => Ok((
+                            core::fill_missing(quotes, yahoo),
+                            Some(format!(
+                                "Shioaji 缺 {} 檔美股，已用 Yahoo 補",
+                                missing.len()
+                            )),
+                        )),
+                        Err(e) => Ok((
+                            quotes,
+                            Some(format!(
+                                "Shioaji 缺 {} 檔美股且 Yahoo 失敗：{e}",
+                                missing.len()
+                            )),
+                        )),
+                    }
+                }
+            }
+            Err(e) => yahoo::fetch(client, codes).map(|q| {
+                (
+                    q,
+                    Some(format!("Shioaji sidecar 無回應（{e}），美股已改用 Yahoo")),
+                )
+            }),
+        },
+        None => yahoo::fetch(client, codes).map(|q| {
+            (
+                q,
+                Some("已選 Shioaji 但找不到 sidecar token，美股先用 Yahoo".into()),
+            )
+        }),
+    }
+}
 /// Quits the program (the same as the tray menu's quit), so it can be stopped from inside the app.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
@@ -1195,7 +1271,7 @@ pub fn run() {
                 let mut tick = 0;
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
-                    let (tw_codes, yahoo_codes, taifex_codes, is_demo, revision, quote_source, sidecar_port) = {
+                    let (tw_codes, yahoo_codes, us_codes, taifex_codes, is_demo, revision, quote_source, sidecar_port) = {
                         let mut s = poll_state.lock().unwrap_or_else(PoisonError::into_inner);
                         let at = now();
                         // Polling covers the union of every watch group, not just the active tab.
@@ -1234,6 +1310,12 @@ pub fn run() {
                         if has_usd_position && !yahoo_codes.iter().any(|c| c == "TWD=X") {
                             yahoo_codes.push("TWD=X".into());
                         }
+                        // US stock tickers split out of the Yahoo bucket:
+                        // under the Shioaji source they are asked of the
+                        // sidecar first (fetch_us), with Yahoo filling gaps.
+                        // Indices, futures and FX (TWD=X included) stay in
+                        // the Yahoo-only half.
+                        let (us_codes, yahoo_codes) = split_yahoo_bucket(yahoo_codes);
                         // The TWSE polling window gates only the Taiwan fetch. Yahoo
                         // symbols trade on US hours (Taipei night) and TAIFEX
                         // symbols trade the futures night session, so either
@@ -1242,7 +1324,11 @@ pub fn run() {
                         // before. A cold start (nothing fetched yet) still
                         // fills every list once.
                         let tw_due = s.demo || s.polling_window(at) || s.last_fetch.is_none();
-                        if !tw_due && yahoo_codes.is_empty() && taifex_codes.is_empty() {
+                        if !tw_due
+                            && yahoo_codes.is_empty()
+                            && us_codes.is_empty()
+                            && taifex_codes.is_empty()
+                        {
                             s.next_poll = at + 60_000;
                             continue;
                         }
@@ -1250,6 +1336,7 @@ pub fn run() {
                         (
                             if tw_due { tw_codes } else { Vec::new() },
                             yahoo_codes,
+                            us_codes,
                             taifex_codes,
                             s.demo,
                             s.config_revision,
@@ -1262,6 +1349,7 @@ pub fn run() {
                         tick += 1;
                         let mut codes = tw_codes.clone();
                         codes.extend(yahoo_codes.iter().cloned());
+                        codes.extend(us_codes.iter().cloned());
                         codes.extend(taifex_codes.iter().cloned());
                         Ok(core::demo_quotes(&codes, tick))
                     } else {
@@ -1277,7 +1365,7 @@ pub fn run() {
                             ) {
                                 Ok((served, n)) => {
                                     quotes.extend(served);
-                                    note = n;
+                                    note = merge_note(note, n);
                                 }
                                 Err(e) => errors.push(e),
                             }
@@ -1285,6 +1373,21 @@ pub fn run() {
                         if !yahoo_codes.is_empty() {
                             match yahoo::fetch(&client, &yahoo_codes) {
                                 Ok(served) => quotes.extend(served),
+                                Err(e) => errors.push(e),
+                            }
+                        }
+                        if !us_codes.is_empty() {
+                            match fetch_us(
+                                &client,
+                                &sidecar_client,
+                                &quote_source,
+                                sidecar_port,
+                                &us_codes,
+                            ) {
+                                Ok((served, n)) => {
+                                    quotes.extend(served);
+                                    note = merge_note(note, n);
+                                }
                                 Err(e) => errors.push(e),
                             }
                         }
@@ -1608,7 +1711,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_link_opens_externally, migrate_legacy_data_dir};
+    use super::{
+        chat_link_opens_externally, merge_note, migrate_legacy_data_dir, split_yahoo_bucket,
+    };
     use std::path::PathBuf;
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1669,6 +1774,36 @@ mod tests {
         // Not even the other files are copied once the new dir is in use.
         assert!(!new.join("sidecar-token.txt").exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn yahoo_bucket_splits_us_stocks_from_yahoo_only_symbols() {
+        let bucket: Vec<String> = [
+            "NVDA", "^VIX", "AAPL", "BZ=F", "TWD=X", "BRK.B", "^TWII", "QQQ",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (us, yahoo_only) = split_yahoo_bucket(bucket);
+        // Plain tickers (class-share dot included) are sidecar-eligible,
+        // in their original relative order.
+        assert_eq!(us, ["NVDA", "AAPL", "BRK.B", "QQQ"]);
+        // Indices, futures and FX — the internal TWD=X rate included —
+        // never leave the Yahoo route.
+        assert_eq!(yahoo_only, ["^VIX", "BZ=F", "TWD=X", "^TWII"]);
+        let (us, yahoo_only) = split_yahoo_bucket(Vec::new());
+        assert!(us.is_empty() && yahoo_only.is_empty());
+    }
+
+    #[test]
+    fn merge_note_joins_route_notes_in_order() {
+        assert_eq!(merge_note(None, None), None);
+        assert_eq!(merge_note(Some("a".into()), None).as_deref(), Some("a"));
+        assert_eq!(merge_note(None, Some("b".into())).as_deref(), Some("b"));
+        assert_eq!(
+            merge_note(Some("a".into()), Some("b".into())).as_deref(),
+            Some("a；b")
+        );
     }
 
     #[test]

@@ -127,6 +127,19 @@ pub fn is_tw_symbol(code: &str) -> bool {
 pub fn is_taifex_symbol(code: &str) -> bool {
     matches!(code, "TXF")
 }
+/// US stock tickers: plain tickers with no market decoration — no ^ index
+/// prefix, no =F/=X suffix, not a Taiwan code (those carry a digit), not a
+/// TAIFEX family code. These are the codes the Shioaji sidecar can also
+/// serve (its US channel resolves them with region "US"); every other
+/// Yahoo-bucket symbol (^ indices, futures, FX) stays Yahoo-only. A
+/// class-share dot rides along (BRK.B).
+pub fn is_us_stock_symbol(code: &str) -> bool {
+    !code.is_empty()
+        && !code.starts_with('^')
+        && !code.contains('=')
+        && !is_tw_symbol(code)
+        && !is_taifex_symbol(code)
+}
 /// Whether a TAIFEX session is running at `at` (Taipei): the regular session
 /// 08:45–13:45 and the after-hours session 15:00–05:00, Monday to Friday,
 /// the night session running into Saturday 05:00. Like the US calendar above
@@ -3378,6 +3391,43 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].symbol, "0050");
         assert!(parse_sidecar(&json!({"nope":[]}), t).is_err());
+    }
+    #[test]
+    fn us_stock_symbols_are_plain_tickers_only() {
+        // The sidecar's US channel can serve exactly these.
+        for code in ["NVDA", "AAPL", "QQQ", "SPY", "VOO", "BRK.B", "MSTY"] {
+            assert!(is_us_stock_symbol(code), "{code}");
+        }
+        // Indices, futures and FX stay Yahoo-only.
+        for code in ["^VIX", "^TWII", "^IXIC", "BZ=F", "CL=F", "TWD=X"] {
+            assert!(!is_us_stock_symbol(code), "{code}");
+        }
+        // Taiwan codes (digit-bearing, t00/o00 included) and the TAIFEX
+        // family have their own routes.
+        for code in ["2330", "00685L", "t00", "o00", "TXF", ""] {
+            assert!(!is_us_stock_symbol(code), "{code}");
+        }
+    }
+    #[test]
+    fn sidecar_us_quotes_parse_with_recomputed_change() {
+        let t = ts();
+        // A US quote off the sidecar's snapshot channel: same wire shape as
+        // the Taiwan streaming quotes, so the same recomputation discipline
+        // applies — the claimed changePercent is not trusted.
+        let v = json!({"quotes":[{"symbol":"NVDA","name":"NVIDIA Corporation","price":125.53,"bid":125.50,"ask":125.56,"previous":145.98,"changePercent":99.,"mid":55.,"tradeAt":t,"dayHigh":143.72,"dayLow":124.50,"sourceAt":t,"receivedAt":1,"date":"20261121","source":"Shioaji"}]});
+        let p = parse_sidecar(&v, t + 500).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].symbol, "NVDA");
+        assert_eq!(p[0].price, Some(125.53));
+        assert_eq!(
+            p[0].change_percent,
+            Some((125.53 / 145.98 - 1.) * 100.),
+            "change is recomputed from price and previous close"
+        );
+        assert_eq!(p[0].mid, Some((125.50 + 125.56) / 2.));
+        assert_eq!(p[0].day_high, Some(143.72));
+        assert_eq!(p[0].source, "Shioaji");
+        assert_eq!(p[0].received_at, t + 500);
     }
     #[test]
     fn fill_missing_prefers_primary_quotes() {

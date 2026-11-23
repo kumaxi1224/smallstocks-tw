@@ -11,6 +11,9 @@ Usage:
 Default codes: 2330 0050. Prints the snapshot (last close etc.) for each
 code; snapshots work outside trading hours. During trading hours it also
 subscribes to ticks for a few seconds and prints what arrives.
+
+Plain US tickers (NVDA, AAPL, ...) are resolved with region="US" via the
+contracts v2 API. Requires shioaji==1.8.0b1.
 """
 
 import os
@@ -39,19 +42,34 @@ def main() -> int:
 
     contracts = []
     for code in codes:
+        # Contracts v2 first (the legacy api.Contracts tree is deprecated
+        # in shioaji 1.8); a plain ticker is tried as a US stock second.
         contract = None
-        for market in (api.Contracts.Stocks.TSE, api.Contracts.Stocks.OTC):
-            try:
-                contract = market[code]
-            except Exception:
-                contract = None
-            if contract is not None:
-                break
+        region = "US" if code.isalpha() and code.upper() == code else None
+        try:
+            contract = api.contracts.get(code, region=region) if region \
+                else api.contracts.get(code)
+        except Exception:
+            contract = None
+        if contract is None:
+            for market in (api.Contracts.Stocks.TSE, api.Contracts.Stocks.OTC):
+                try:
+                    contract = market[code]
+                except Exception:
+                    contract = None
+                if contract is not None:
+                    break
         if contract is None:
             print(f"{code}: contract not found")
             continue
         contracts.append(contract)
-        print(f"{code}: contract ok - {getattr(contract, 'name', '')} "
+        name = getattr(contract, "name", "") or ""
+        if not name:
+            try:
+                name = getattr(api.contracts.info(contract), "name", "") or ""
+            except Exception:
+                pass
+        print(f"{code}: contract ok - {name} "
               f"({getattr(contract, 'exchange', '')})")
 
     if contracts:

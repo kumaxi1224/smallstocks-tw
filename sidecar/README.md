@@ -22,6 +22,28 @@ source_at（來源時間）與 received_at（取得時間）分開；
 成交價只來自 Tick 的成交價，bid/ask 只用於 mid，不冒充成交價；
 新鮮度沿用 FRESH_MS（180 秒），Shioaji 逐筆遠比這即時。
 
+## 美股通道（v0.1.43 起，需 shioaji==1.8.0b1）
+
+sidecar 需要 `shioaji==1.8.0b1`：`pip install "shioaji==1.8.0b1"`。
+同一支 sidecar、同一個登入、同一個 `/quotes` 端點，另服務美股：
+
+- 純美股代號（NVDA、AAPL、BRK.B 等英文字母代號；含 `^` 指數、`=` 期貨／
+  匯率不算）以 contracts v2 的 `api.contracts.get(code, region="US")`
+  解析，台股合約解析也改走 v2（`api.contracts.get(code)`），舊
+  `api.Contracts` 樹僅作後備查詢。
+- 美股報價以 `api.snapshots` 約每 20 秒輪詢：price = 快照 close（最後
+  成交價）、previous = 合約 info 的 reference（每日刷新一次）、
+  dayHigh/dayLow/open/volume 取自快照、bid/ask 取自快照委買／委賣價
+  （只進 bid/ask 欄位，絕不冒充成交價）、sourceAt = 快照自己的 ts，
+  無 ts 的快照直接丟棄、不以本機時間冒充。date 比照 Yahoo adapter，
+  用來源時間的台北日期。
+- 美股 tick 另做 best-effort 訂閱（`api.subscribe`）；即時 tick 事件
+  形狀尚未在美股盤中驗證，快照通道才是保證，tick 到達時經既有
+  on_tick 更新同一筆快取。
+- app 端：`quoteSource = "shioaji"` 時，美股代號先問 sidecar、缺檔才
+  用 Yahoo 補；sidecar 無回應時美股全走 Yahoo（與舊行為相同）。
+  指數／期貨／匯率維持 Yahoo 專屬，不經 sidecar。
+
 ## Sidecar API
 
 - `GET /health` → `{"ok": true, ...}`
