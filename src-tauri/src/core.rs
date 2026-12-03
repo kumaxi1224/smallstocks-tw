@@ -3281,6 +3281,33 @@ mod tests {
         assert_eq!(parse_mis(&junk, t).unwrap()[0].price, None);
     }
     #[test]
+    fn an_index_row_has_no_trade_block_so_it_never_carries_a_trade_time() {
+        // The real MIS shape for tse_t00.tw (2026-11-18): an index row has
+        // no `trade` block, so the close view cannot rely on trade_at for
+        // it — only on the last update stamp. Regression anchor for the
+        // 2026-11-25 t00 close, which fell back to the previous day's bar
+        // because its stamp straddled 13:30.
+        let t = ts();
+        let v = json!({"rtcode":"0000","msgArray":[{
+            "c":"t00","n":"發行量加權股價指數","ex":"tse","d":"20261118","t":"12:18:00",
+            "o":"40720.09","h":"40938.20","l":"39260.99","y":"40092.11","z":"40469.59"}]});
+        let p = parse_mis(&v, t).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].symbol, "t00");
+        assert_eq!(p[0].price, Some(40469.59));
+        assert_eq!(p[0].date, "20261118");
+        assert_eq!(p[0].trade_at, None, "index rows have no trade block");
+        assert_eq!(
+            p[0].source_at,
+            FixedOffset::east_opt(28800)
+                .unwrap()
+                .with_ymd_and_hms(2026, 11, 18, 12, 18, 0)
+                .unwrap()
+                .timestamp_millis(),
+            "source_at is the row's last update stamp"
+        );
+    }
+    #[test]
     fn a_touch_between_two_updates_is_caught_from_the_day_high_and_low() {
         let t = ts();
         let snap = |price: f64, high: f64, low: f64, at: i64| {

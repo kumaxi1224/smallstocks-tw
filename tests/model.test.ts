@@ -227,6 +227,65 @@ describe("what a closed session shows", () => {
     expect(closeDay(noRange, "2330")).toMatchObject({ high: null, low: null });
   });
 });
+describe("a trade-less quote at the close (index)", () => {
+  // 2026-11-25: t00 closed at 38,195.43 (-4.80%) but the app showed the
+  // 11/24 bar (40,122.35). MIS index rows carry no `trade` block, so the
+  // quote has no tradeAt and its last update stamp is the source's
+  // 5-second push grid — it can straddle 13:30 by seconds, or lag by a
+  // few missed fill rounds, while still being today's last price.
+  const at = (time: string) => Date.parse(`2026-11-25T${time}+08:00`);
+  const monday = { date: "2026-11-24", close: 40122.35, changePercent: 8.99 };
+  const t00 = (now: string, quote: Record<string, unknown>, days = [monday]) =>
+    ({
+      now: at(now),
+      watchlist: ["t00"],
+      dailySummaries: { t00: { days } },
+      quotes: {
+        t00: {
+          price: 38195.43,
+          changePercent: -4.8,
+          previous: 40122.35,
+          date: "20261125",
+          dayHigh: 39983.91,
+          dayLow: 36681.9,
+          ...quote,
+        },
+      },
+    }) as unknown as Parameters<typeof closeDay>[0];
+  it("shows today's last live price when the last update straddles 13:30", () => {
+    const view = closeDay(t00("13:35:00", { sourceAt: at("13:29:55") }), "t00");
+    expect(view).toMatchObject({
+      date: "2026-11-25",
+      close: 38195.43,
+      kind: "final",
+    });
+  });
+  it("shows it too after a few missed fill rounds", () => {
+    const view = closeDay(t00("13:35:00", { sourceAt: at("13:25:00") }), "t00");
+    expect(view).toMatchObject({ kind: "final", close: 38195.43 });
+  });
+  it("still swaps to the official row once it arrives at 15:00", () => {
+    const view = closeDay(
+      t00(
+        "15:30:00",
+        { sourceAt: at("13:29:55") },
+        [monday, { date: "2026-11-25", close: 38195.43, changePercent: -4.8 }],
+      ),
+      "t00",
+    );
+    expect(view).toMatchObject({ kind: "official", close: 38195.43 });
+  });
+  it("still waits out a postponed close", () => {
+    expect(
+      closeDay(t00("13:32:00", { sourceAt: at("13:31:00") }), "t00")?.kind,
+    ).toBe("previous");
+  });
+  it("does not mistake a quote that went stale long before the close for it", () => {
+    expect(
+      closeDay(t00("13:36:00", { sourceAt: at("10:00:00") }), "t00")?.kind,
+    ).toBe("previous");
+  });
+});
 import {
   aging,
   ageSeconds,

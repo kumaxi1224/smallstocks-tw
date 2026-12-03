@@ -93,6 +93,28 @@ def snapshot_ts_ms(snap):
     return None
 
 
+def us_tick_ts_ms(tick):
+    """A UsTick's own timestamp as epoch milliseconds, or None.
+
+    UsTick carries datetime_us (epoch microseconds) alongside an ISO
+    string datetime; prefer the integer. A tick whose time cannot be
+    established yields None and the caller drops it — source time is
+    never faked with our clock."""
+    us = getattr(tick, "datetime_us", None)
+    if isinstance(us, (int, float)) and us > 0:
+        return int(us // 1000)
+    dt = getattr(tick, "datetime", None)
+    if isinstance(dt, datetime):
+        return int(dt.timestamp() * 1000)
+    if isinstance(dt, str):
+        try:
+            parsed = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return int(parsed.timestamp() * 1000)
+    return None
+
+
 def taipei_date_str(ms: int) -> str:
     """YYYYMMDD of an epoch-ms instant in Asia/Taipei — the app's own
     calendar, matching how the Yahoo adapter dates US quotes."""
@@ -209,6 +231,33 @@ class QuoteCache:
             # The app dates every quote in its own (Taipei) calendar.
             q["_date"] = taipei_date_str(ts)
 
+    def on_us_tick(self, tick):
+        """One US streaming tick (shioaji 1.8 UsTick). Only the trade
+        price and the tick's own timestamp are taken; the 20-second
+        snapshot poll keeps owning open/high/low/volume/previous, so a
+        tick can only freshen an entry a snapshot already created. An
+        out-of-order tick never rewinds the quote."""
+        code = getattr(tick, "code", None)
+        if not code:
+            return
+        ts = us_tick_ts_ms(tick)
+        if ts is None:
+            return
+        price = getattr(tick, "price", None) or getattr(tick, "close", None)
+        if not price:
+            return
+        price = float(price)
+        with self._lock:
+            q = self._q.get(code)
+            if q is None:
+                return
+            if q["sourceAt"] is not None and ts < q["sourceAt"]:
+                return
+            q["price"] = price
+            q["tradeAt"] = ts
+            q["sourceAt"] = ts
+            q["_date"] = taipei_date_str(ts)
+
     def snapshot(self, codes):
         out = []
         with self._lock:
@@ -294,6 +343,23 @@ class ShioajiFeed:
                 self.cache.on_bidask(bidask)
             except Exception:
                 pass
+
+        # US ticks arrive as UsTick objects on their own topic. With no
+        # consumer registered, the 1.8 core prints every tick's repr to
+        # the console (observed live 2026-11-25: an NVDA after-hours
+        # flood). Registered here, they quietly freshen the snapshot-fed
+        # cache instead. The handler takes *args because the exact
+        # callback arity for the US topic is not documented; the tick is
+        # always the last argument.
+        try:
+            @self.api.on_us_tick()
+            def _us_tick(*args):
+                try:
+                    self.cache.on_us_tick(args[-1])
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _tw_contract(self, code):
         """Resolve a Taiwan code, contracts v2 first (the legacy
@@ -402,10 +468,10 @@ class ShioajiFeed:
             self._us_thread.start()
 
     def _subscribe_us_tick(self, contract):
-        """Best effort: streaming US ticks are unverified (the probe ran
-        outside US hours), so the snapshot poll below is the guarantee
-        and any failure here is silent. If ticks do arrive through the
-        stk v1 callback, QuoteCache.on_tick updates the same entry."""
+        """Best effort: the snapshot poll below is the guarantee and any
+        failure here is silent. Ticks arrive through the on_us_tick
+        callback registered in __init__ (verified live 2026-11-25) and
+        freshen the same cache entries via QuoteCache.on_us_tick."""
         try:
             self.api.subscribe(contract,
                                quote_type=self._sj.QuoteType.Tick)
@@ -499,6 +565,15 @@ class MockFeed:
                 snap.change_price = price - base * 0.99
                 self.cache.on_us_snapshot(code, f"Mock {code}",
                                           base * 0.99, snap)
+                # A synthetic UsTick half a second after the snapshot:
+                # the served price must follow the tick, not the snapshot.
+                ut = T()
+                ut.code = code
+                ut.price = price + 0.25
+                ut.close = price
+                ut.datetime_us = snap.ts // 1000 + 500_000
+                ut.datetime = None
+                self.cache.on_us_tick(ut)
             for code, base in MOCK_BASE.items():
                 price = base + ((step * 7) % 11) - 5
                 t = T()

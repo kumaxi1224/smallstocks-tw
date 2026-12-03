@@ -467,7 +467,10 @@ export const BOOK_NOTE = "委託價（買賣中間價），非成交價";
  *  - "official": the official daily row for today (published after 15:00).
  *  - "final": today's last trade from the live source, once the session has ended (the closing
  *    auction trade at 13:30, or from 13:34 for a postponed close). It is labelled as awaiting the
- *    official daily data and is replaced by it when that arrives.
+ *    official daily data and is replaced by it when that arrives. A quote without a trade time —
+ *    an index, whose live source only stamps the last update — settles on that stamp instead:
+ *    it lands on the source's push grid and can straddle 13:30 by seconds, or lag by a few
+ *    missed fill rounds, while still being today's last price.
  *  - "previous": the latest earlier trading day, used before today's close is known.
  */
 export interface CloseDay {
@@ -496,9 +499,15 @@ export function closeDay(
       closeAt = Date.parse(`${today}T13:30:00+08:00`),
       traded = q.tradeAt ?? 0;
     const sameDay = q.date === today.replaceAll("-", "");
+    // The postponed-close guard is `now >= 13:34`. The sourceAt bound only
+    // refuses a quote that went stale well before the close: a trade-less
+    // quote (an index) carries only a last-update stamp, which can straddle
+    // 13:30 by seconds or lag by a few missed fill rounds while still being
+    // today's last price. Ten minutes covers that without letting a
+    // morning-stale quote pose as the close.
     const settled =
       traded >= closeAt ||
-      (s.now >= closeAt + 4 * 60_000 && q.sourceAt >= closeAt);
+      (s.now >= closeAt + 4 * 60_000 && q.sourceAt >= closeAt - 10 * 60_000);
     if (d?.date === today)
       return {
         date: d.date,
